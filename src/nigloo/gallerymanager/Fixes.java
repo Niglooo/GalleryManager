@@ -13,9 +13,12 @@ import java.lang.Character.UnicodeBlock;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDate;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -178,5 +181,37 @@ public class Fixes
         }
 
         return true;
+    }
+
+    public static void removeAllAfter(Gallery gallery, Path path, Downloader downloader, LocalDate dateLimite) throws IOException
+    {
+        try (Stream<Path> list = Files.list(path)) {
+            list.filter(Files::isDirectory)
+                    .filter(dir -> {
+                        String name = dir.getFileName().toString();
+                        try {
+                            LocalDate date = LocalDate.parse(name.substring(0, 10));
+                            return date.compareTo(dateLimite) >= 0;
+                        }
+                        catch (Exception e) {
+                            return false;
+                        }
+                    })
+                    .forEach(dir -> {
+                        Collection<Image> images = gallery.findImagesIn(dir, false);
+                        images.forEach(downloader::removeMapping);
+                        gallery.deleteImages(images);
+                        images.forEach(image -> {
+                            try
+                            {
+                                Files.delete(image.getAbsolutePath());
+                            }
+                            catch (IOException e)
+                            {
+                                System.out.println("Could not delete "+image.getPath()+" => "+e.getMessage());
+                            }
+                        });
+                    });
+        }
     }
 }

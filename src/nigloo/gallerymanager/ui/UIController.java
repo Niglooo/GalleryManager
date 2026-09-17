@@ -32,7 +32,7 @@ import javafx.stage.WindowEvent;
 import nigloo.gallerymanager.AsyncPools;
 import nigloo.gallerymanager.Fixes;
 import nigloo.gallerymanager.autodownloader.Downloader;
-import nigloo.gallerymanager.autodownloader.KemonoFanboxDownloader;
+import nigloo.gallerymanager.autodownloader.ArchiveFanboxDownloader;
 import nigloo.gallerymanager.filter.ImageFilter;
 import nigloo.gallerymanager.model.Artist;
 import nigloo.gallerymanager.model.Gallery;
@@ -78,6 +78,7 @@ import java.nio.file.StandardCopyOption;
 import java.text.ChoiceFormat;
 import java.text.MessageFormat;
 import java.text.ParseException;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -221,10 +222,11 @@ public class UIController extends Application
 										   .stream()
 										   .map(Artist::getAutodownloaders)
 										   .flatMap(List::stream)
-										   .filter(KemonoFanboxDownloader.class::isInstance)
+										   .filter(ArchiveFanboxDownloader.class::isInstance)
 										   .findAny()
 										   .get();
 			Fixes.removeBadFiles(gallery, path, downloader);
+//			Fixes.removeAllAfter(gallery, path, downloader, LocalDate.of(2026, 4, 13));
 			saveGallery();
 			System.exit(42);
 		}

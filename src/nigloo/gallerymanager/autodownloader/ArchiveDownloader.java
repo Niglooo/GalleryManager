@@ -1,16 +1,18 @@
 package nigloo.gallerymanager.autodownloader;
 
-import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
 import nigloo.tool.Utils;
 import nigloo.tool.gson.JsonHelper;
+import org.jsoup.Jsoup;
+import org.jsoup.nodes.Element;
+import org.jsoup.select.Elements;
 
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpResponse.BodyHandlers;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -24,14 +26,14 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 
-public abstract class KemonoDownloader extends Downloader {
-    // https://kemono.cr/documentation/api
+public abstract class ArchiveDownloader extends Downloader {
+    // https://pawchive.pw/api/swagger_schema
     private static final int PAGE_SIZE = 50; // Forced by the API
     private static final String POSTS_DETAIL_CACHE_KEY = "posts-detail";
 
     private final transient String originalProvider;
 
-    protected KemonoDownloader(String originalProvider) {
+    protected ArchiveDownloader(String originalProvider) {
         this.originalProvider = originalProvider;
     }
 
@@ -42,24 +44,24 @@ public abstract class KemonoDownloader extends Downloader {
     }
 
     private String buildApiUrl(String path) {
-        return "https://kemono.cr/api/v1" + path;
+        return "https://pawchive.pw/api/v1" + path;
     }
 
-    private String buildDataUrl(String server, String path) {
-        return server + "/data" + path;
+    private String buildPageUrl(String path) {
+        return "https://pawchive.pw" + path;
     }
 
     @Override
     protected Iterator<Post> listPosts(DownloadSession session) throws Exception {
-        return new KemonoPostIterator(session);
+        return new ArchivePostIterator(session);
     }
 
-    private class KemonoPostIterator extends BasePostIterator
+    private class ArchivePostIterator extends BasePostIterator
     {
         private int nextPage = 0;
         private Iterator<Post> postsIt;
 
-        public KemonoPostIterator(DownloadSession session) throws Exception {
+        public ArchivePostIterator(DownloadSession session) throws Exception {
             super(session);
             postsIt = Collections.emptyIterator();
             computeNextPost();
@@ -77,7 +79,7 @@ public abstract class KemonoDownloader extends Downloader {
                     .newBuilder()
                     .uri(new URI(buildApiUrl("/" + originalProvider + "/user/" + creatorId + "/posts?o=" + (nextPage * PAGE_SIZE))))
                     .GET()
-                    .headers(getHeaders(session))
+                    .header("Accept", "application/json")
                     .build();
             HttpResponse<JsonElement> response = session.send(request, JsonHelper.httpBodyHandler());
 
@@ -101,19 +103,26 @@ public abstract class KemonoDownloader extends Downloader {
         }
     }
 
-    private JsonObject getPostDetail(DownloadSession session, Post post)
+    // Not enough details in post detail from API (no difference between images and files)
+    // Use the HTML instead
+    private Element getPostDetail(DownloadSession session, Post post)
     {
-        Map<String, JsonObject> cache = session.getExtraInfo(POSTS_DETAIL_CACHE_KEY);
+        Map<String, Element> cache = session.getExtraInfo(POSTS_DETAIL_CACHE_KEY);
         return cache.computeIfAbsent(post.id(), postId -> {
             try
             {
                 HttpRequest request = HttpRequest
                         .newBuilder()
-                        .uri(new URI(buildApiUrl("/" + originalProvider + "/user/" + creatorId + "/post/" + postId)))
+                        .uri(new URI(buildPageUrl("/" + originalProvider + "/user/" + creatorId + "/post/" + postId)))
                         .GET()
-                        .headers(getHeaders(session))
+                        .header("Accept", "text/html, */*")
                         .build();
-                return session.send(request, JsonHelper.httpBodyHandler()).body().getAsJsonObject();
+                String html = session.send(request, BodyHandlers.ofString()).body();
+                Element htmlPost = Jsoup.parse(html).getElementById("page");
+                if (!htmlPost.select(".state-badge--preview").isEmpty()) {
+                    throw new IllegalStateException("Post (%s) \"%s\" is preview only".formatted(post.id(), post.title()));
+                }
+                return htmlPost;
             }
             catch (URISyntaxException | IOException | InterruptedException e) {
                 throw Utils.asRunTimeException(e);
@@ -121,28 +130,27 @@ public abstract class KemonoDownloader extends Downloader {
         });
     }
 
-    private List<String> extractTags(JsonObject jPost) {
-        return JsonHelper.stream(JsonHelper.followPath(jPost, "post.tags", JsonArray.class))
-                         .map(JsonElement::getAsString)
-                         .toList();
+    private List<String> extractTags(Element htmlPost) {
+        return htmlPost.select("#post-tags a").stream().map(Element::text).toList();
     }
 
     @Override
     protected CompletableFuture<List<PostImage>> listImages(DownloadSession session, Post post) {
-        JsonObject jPost = getPostDetail(session, post);
-        JsonArray jImages = JsonHelper.followPath(jPost, "previews", JsonArray.class);
-        List<String> tags = extractTags(jPost);
+        Element htmlPost = getPostDetail(session, post);
+        Elements htmlImages = htmlPost.select(".post__files .post__thumbnail figure");
+        List<String> tags = extractTags(htmlPost);
 
-        List<PostImage> images = JsonHelper.stream(jImages)
-                                           .filter(jImage -> !"embed".equals(JsonHelper.followPath(jImage, "type")))
-                                           .map( jImage -> {
-            String path = JsonHelper.followPath(jImage, "path");
-            String server = JsonHelper.followPath(jImage, "server");
-            String url = buildDataUrl(server, path);
-            String imageFilename = JsonHelper.followPath(jImage, "name");
-            String imageId = imageFilename;
-            return PostImage.create(imageId, imageFilename, url, tags);
-        }).collect(Collectors.toCollection(ArrayList::new));
+        List<PostImage> images = htmlImages
+                .stream()
+                .map(htmlImage -> {
+                    Elements link = htmlImage.select("a");
+                    String url = link.attr("href");
+                    String imageFilename = link.attr("download");
+                    String imageId = imageFilename;
+                    return PostImage.create(imageId, imageFilename, url, tags);
+                })
+                .filter(image -> !image.filename().startsWith("cover."))
+                .collect(Collectors.toCollection(ArrayList::new));
 
         if (!images.isEmpty() && images.stream().skip(1).anyMatch(images.getFirst()::equals)) {
             images.removeFirst();
@@ -153,28 +161,18 @@ public abstract class KemonoDownloader extends Downloader {
 
     @Override
     protected CompletableFuture<List<PostFile>> listFiles(DownloadSession session, Post post) {
-        JsonObject jPost = getPostDetail(session, post);
-        JsonArray jFiles = JsonHelper.followPath(jPost, "attachments", JsonArray.class);
-        List<String> tags = extractTags(jPost);
+        Element htmlPost = getPostDetail(session, post);
+        Elements htmlFiles = htmlPost.select(".post__attachments .post__attachment");
+        List<String> tags = extractTags(htmlPost);
 
-        List<PostFile> files = JsonHelper.stream(jFiles).map( jImage -> {
-            String path = JsonHelper.followPath(jImage, "path");
-            String server = JsonHelper.followPath(jImage, "server");
-            String url = buildDataUrl(server, path);
-            String filename = JsonHelper.followPath(jImage, "name");
+        List<PostFile> files = htmlFiles.stream().map( htmlFile -> {
+            Elements link = htmlFile.select("a");
+            String url = link.attr("href");
+            String filename = link.attr("download");
             String fileId = filename;
             return PostFile.create(fileId, filename, url, tags);
         }).toList();
 
         return CompletableFuture.completedFuture(files);
-    }
-
-    private String[] getHeaders(DownloadSession session)
-    {
-        // @formatter:off
-        return new String[] {
-                "Accept", "text/css"
-        };
-        // @formatter:on
     }
 }
